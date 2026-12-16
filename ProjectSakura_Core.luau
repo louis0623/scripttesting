@@ -1808,6 +1808,7 @@ addStroke(attachBtn, PALETTE.Red, 1.5, 0.15)
 makeCornerBrackets(attachBtn, 6, 1.5, PALETTE.RedGlow)
 
 local hollowAutoOn = false
+_G.ProjectSakuraHollowShredArmed = false
 local hollowTypes = {
 	Frog = false,
 	Fishbone = false,
@@ -1869,12 +1870,15 @@ track(hollowMain.Activated:Connect(function()
 	hollowMain.BackgroundColor3 = hollowAutoOn and PALETTE.Red or PALETTE.PanelAlt
 	hollowMain.TextColor3 = hollowAutoOn and PALETTE.BgDark or PALETTE.RedGlow
 	if hollowAutoOn then
+		_G.ProjectSakuraHollowShredArmed = false
 		for key in pairs(skillRows) do armed[key]=true paintRow(key) end
 		refreshArmed()
 		isAttaching=false
 		setRunning(false)
 		refreshAttachVisuals()
 	else
+		_G.ProjectSakuraHollowShredGen = (_G.ProjectSakuraHollowShredGen or 0) + 1
+		_G.ProjectSakuraHollowShredAlive = false
 		isAttaching=false
 		setRunning(false)
 		refreshAttachVisuals()
@@ -1913,7 +1917,253 @@ track(RunService.RenderStepped:Connect(function()
 	if best then
 		isAttaching = true
 		_G.ProjectSakuraHollowAutoTarget = best
-		if not running then
+		-- Midknight (311): shred watcher drives hollow combat too (while boss
+		-- farm is armed); never start AutoSkill over it.
+		local shredHollow = _G.ProjectSakuraBossFarm and _G.ProjectSakuraBossFarm.combatStandId == 311 and lp.Data.Stand.Value == 311
+		if shredHollow and running then
+			setRunning(false)
+		end
+		if shredHollow and not (_G.ProjectSakuraBossFarm and _G.ProjectSakuraBossFarm.active) and not _G.ProjectSakuraHollowShredAlive then
+			-- Independent hollow shred thread (boss farm OFF): same windup-skip
+			-- cast/lure/reset loop as the boss watcher, hollow target only.
+			-- Exits itself if boss farm gets armed (boss thread takes over).
+			_G.ProjectSakuraHollowShredAlive = true
+			_G.ProjectSakuraHollowShredGen = (_G.ProjectSakuraHollowShredGen or 0) + 1
+			local myGenH = _G.ProjectSakuraHollowShredGen
+			task.spawn(function()
+				local hPhase = "idle"
+				local hLastHp, hStableAt = nil, 0
+				local hTicked, hTickedAt, hHighTp = false, 0, false
+				local hFlip, hSafeSide, hNextCastAt, hResetAt = false, 0, 0, 0
+				local function hLog(msg)
+					if _G.ProjectSakuraLog then _G.ProjectSakuraLog.write("[BOSS FARM] NEW DAWN SHRED: " .. msg) end
+				end
+				local function hPress(k)
+					local code = Enum.KeyCode[k]
+					if code then
+						VirtualInputManager:SendKeyEvent(true, code, false, game)
+						task.wait(0.06)
+						VirtualInputManager:SendKeyEvent(false, code, false, game)
+					end
+				end
+				local function hOk()
+					local bf2 = _G.ProjectSakuraBossFarm
+					return bf2 ~= nil and not bf2.active and bf2.combatStandId == 311 and lp.Data.Stand.Value == 311 and not running and hollowAutoOn
+				end
+				while _G.ProjectSakuraHollowShredGen == myGenH do
+					task.wait(0.1)
+					local farm = _G.ProjectSakuraBossFarm
+					if farm then
+						farm._shredTick = os.clock()
+						if farm._shredParkPos then farm._shredParkPos.at = os.clock() end
+					end
+					local hollowModel = _G.ProjectSakuraHollowAutoTarget
+					local hollowHum = hollowModel and hollowModel:FindFirstChildOfClass("Humanoid")
+					local engagedH = hollowAutoOn and hollowModel ~= nil and hollowHum ~= nil and hollowHum.Health > 0 and hOk() and not (farm and farm._held) and not (farm and farm._looting)
+					if not engagedH then
+						if hPhase ~= "idle" then
+							hPhase = "idle"
+							if farm then farm._shredParkPos = nil end
+						end
+					else
+						local boss = hollowModel
+						local bHum = hollowHum
+						local shTargetName = boss.Name
+						if not boss or not bHum or bHum.Health <= 0 then
+							hPhase = "idle"
+							farm._shredParkPos = nil
+						elseif hPhase == "idle" then
+							local bpos = nil
+							pcall(function() bpos = boss:GetPivot().Position end)
+							local hrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+							local pHum = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+							if bpos and hrp and pHum and pHum.Health > 0 and os.clock() < hNextCastAt then
+								farm._shredParkPos = { pos = bpos, height = 80, at = os.clock() }
+							end
+							if bpos and hrp and pHum and pHum.Health > 0 and os.clock() >= hNextCastAt then
+								local castChar = lp.Character
+								local safePos = nil
+								do
+									local rpSafe = RaycastParams.new()
+									rpSafe.FilterType = Enum.RaycastFilterType.Exclude
+									rpSafe.FilterDescendantsInstances = { boss, lp.Character }
+									local function groundOK(cand)
+										local hitS = workspace:Raycast(cand + Vector3.new(0, 10, 0), Vector3.new(0, -40, 0), rpSafe)
+										return hitS ~= nil and math.abs(hitS.Position.Y - bpos.Y) < 8 and hitS.Normal.Y > 0.7
+									end
+									local sideOffs = {
+										Vector3.new(0, 0, 25),
+										Vector3.new(0, 0, -25),
+										Vector3.new(25, 0, 0),
+										Vector3.new(-25, 0, 0),
+										Vector3.new(18, 0, 18),
+										Vector3.new(-18, 0, 18),
+										Vector3.new(18, 0, -18),
+										Vector3.new(-18, 0, -18),
+									}
+									for tries = 1, #sideOffs do
+										local cand = bpos + sideOffs[((hSafeSide + tries - 1) % #sideOffs) + 1]
+										if groundOK(cand) then
+											safePos = cand
+											break
+										end
+									end
+									if not safePos then
+										safePos = bpos + Vector3.new(0, 0, 25)
+									end
+								end
+								local flamePos = safePos
+								local safeCF = CFrame.lookAt(safePos + Vector3.new(0, 2, 0), bpos)
+								farm._shredParkPos = { pos = safePos, height = 6, freefall = true, at = os.clock() }
+								hrp.AssemblyLinearVelocity = Vector3.zero
+								hrp.CFrame = safeCF
+								local settle0 = os.clock()
+								local settleState = "none"
+								local groundedSince = nil
+								local castAborted = false
+								local groundedNow = false
+								local okSettle, errSettle = pcall(function()
+									while os.clock() - settle0 < 3 do
+										if _G.ProjectSakuraHollowShredGen ~= myGenH or not hOk() then break end
+										isAttaching = false
+										if farm._shredParkPos then farm._shredParkPos.at = os.clock() end
+										if lp.Character ~= castChar then
+											castAborted = true
+											break
+										end
+										local ph2 = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+										local bposNow = nil
+										pcall(function() bposNow = boss:GetPivot().Position end)
+										if bposNow then
+											bpos = bposNow
+										end
+										if ph2 then
+											if ph2.Health <= 0 then
+												castAborted = true
+												break
+											end
+											local okSt, st2 = pcall(function() return ph2:GetState() end)
+											settleState = tostring(st2) .. "/" .. tostring(ph2.FloorMaterial)
+											groundedNow = ph2.FloorMaterial ~= Enum.Material.Air and okSt and st2 == Enum.HumanoidStateType.Running and hrp.AssemblyLinearVelocity.Magnitude < 2
+											if groundedNow then
+												if not groundedSince then
+													groundedSince = os.clock()
+												end
+												if os.clock() - groundedSince >= 0.25 then
+													break
+												end
+											else
+												groundedSince = nil
+											end
+										end
+										task.wait(0.1)
+									end
+								end)
+								if not okSettle then
+									castAborted = true
+									hLog("settle error " .. tostring(errSettle))
+								end
+								if not groundedNow then
+									castAborted = true
+								end
+								local okCast, errCast = pcall(function()
+									local distNowPre = (hrp.Position - bpos).Magnitude
+									if castAborted or lp.Character ~= castChar then
+										farm._shredParkPos = nil
+										hNextCastAt = os.clock() + 5
+										hSafeSide = (hSafeSide + 1) % 8
+										hLog("cast aborted (player died/not grounded) -> retry (safeSide=" .. tostring(hSafeSide) .. " settle=[" .. settleState .. "])")
+									else
+										isAttaching = false
+										hPress("Q")
+										task.wait(0.1)
+										hPress("G")
+										task.wait(0.15)
+										local bpos2 = nil
+										pcall(function() bpos2 = boss:GetPivot().Position end)
+										if bpos2 then
+											bpos = bpos2
+										end
+										local lookH = Vector3.new(0, 0, 1)
+										local bhrp = nil
+										pcall(function() bhrp = boss:FindFirstChild("HumanoidRootPart") end)
+										if bhrp then
+											local lv = bhrp.CFrame.LookVector
+											local lh = Vector3.new(lv.X, 0, lv.Z)
+											if lh.Magnitude > 0.1 then
+												lookH = lh.Unit
+											end
+										end
+										local behindPos = bpos - lookH * 3
+										flamePos = behindPos
+										isAttaching = false
+										farm._shredParkPos = { pos = flamePos, height = 6, freefall = true, at = os.clock() }
+										hrp.AssemblyLinearVelocity = Vector3.zero
+										hrp.CFrame = CFrame.lookAt(behindPos + Vector3.new(0, 2, 0), bpos)
+										task.wait(0.4)
+										farm._shredParkPos = { pos = flamePos, height = 6, at = os.clock() }
+										hLastHp = bHum.Health
+										hStableAt = os.clock()
+										hTicked = false
+										hTickedAt = 0
+										hHighTp = false
+										hPhase = "lure"
+										hLog("windup-skip cast at " .. shTargetName .. " hp=" .. tostring(math.ceil(hLastHp)) .. " settle=[" .. settleState .. "] preDist=" .. tostring(math.floor(distNowPre * 10) / 10))
+									end
+								end)
+								if not okCast then
+									farm._shredParkPos = nil
+									hPhase = "idle"
+									hNextCastAt = os.clock() + 5
+									hLog("cast error " .. tostring(errCast))
+								end
+							end
+						elseif hPhase == "lure" then
+							if bHum.Health < hLastHp - 0.5 then
+								hLastHp = bHum.Health
+								hStableAt = os.clock()
+								if not hTicked then
+									hTicked = true
+									if farm._shredParkPos then
+										farm._shredParkPos = { pos = farm._shredParkPos.pos, height = 80, at = os.clock() }
+									end
+									hLog("boss in flame -> tp high to unaggro")
+								end
+							elseif os.clock() - hStableAt > 6 then
+								farm._shredParkPos = nil
+								if hTicked then
+									hLog("flame done on " .. shTargetName .. " hp=" .. tostring(math.ceil(bHum.Health)) .. " -> reset + repeat")
+									hPhase = "resetwait"
+									hResetAt = os.clock()
+									local ph3 = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+									if ph3 and ph3.Health > 0 then
+										ph3.Health = 0
+									end
+								else
+									hFlip = not hFlip
+									hPhase = "idle"
+									hNextCastAt = os.clock() + 8
+									hLog("cast whiffed on " .. shTargetName .. " (no ticks) -> reposition retry in 8s")
+								end
+							end
+						elseif hPhase == "resetwait" then
+							local ph4 = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+							if ph4 and ph4.Health > 0 and os.clock() - hResetAt > 2 then
+								hPhase = "idle"
+							elseif os.clock() - hResetAt > 25 then
+								hPhase = "idle"
+							end
+						end
+					end
+				end
+				local bfEnd = _G.ProjectSakuraBossFarm
+				if bfEnd then
+					bfEnd._shredParkPos = nil
+				end
+				_G.ProjectSakuraHollowShredAlive = false
+			end)
+		end
+		if not running and not shredHollow then
 			setRunning(true)
 			task.spawn(skillLoop)
 		end
@@ -2408,6 +2658,11 @@ track(RunService.Heartbeat:Connect(function()
 	if shredParkEarly and shredParkEarly.freefall and shredParkEarly.at and os.clock() - shredParkEarly.at < 6 then
 		-- New Dawn grounded cast in progress: leave physics untouched so the
 		-- player actually lands (the cast requires real floor contact).
+	elseif shredParkEarly and shredParkEarly.at and os.clock() - shredParkEarly.at < 6 and _G.ProjectSakuraHollowShredAlive then
+		-- Independent hollow shred (boss farm OFF): honor its lure park.
+		myRoot.AssemblyLinearVelocity = Vector3.zero
+		myRoot.AssemblyAngularVelocity = Vector3.zero
+		myRoot.CFrame = shredParkEarly.cf or CFrame.lookAt(shredParkEarly.pos + Vector3.new(0, shredParkEarly.height, 0), shredParkEarly.pos)
 	elseif _G.ProjectSakuraBossFarm and _G.ProjectSakuraBossFarm.active then
 		myRoot.AssemblyLinearVelocity = Vector3.zero
 		myRoot.AssemblyAngularVelocity = Vector3.zero
@@ -5839,7 +6094,10 @@ _G.ProjectSakuraBossFarm = {
 				if farm._shredParkPos then
 					farm._shredParkPos.at = os.clock()
 				end
-				local engaged = farm.name and farm.name ~= "Chariot Requiem" and not farm._held and not farm._looting
+				local hollowModel = (hollowAutoOn and _G.ProjectSakuraHollowAutoTarget) or nil
+				local hollowHum = hollowModel and hollowModel:FindFirstChildOfClass("Humanoid")
+				local hollowEngaged = hollowModel ~= nil and hollowHum ~= nil and hollowHum.Health > 0 and not farm._held and not farm._looting and farm.name ~= "Chariot Requiem"
+				local engaged = (farm.name and farm.name ~= "Chariot Requiem" and not farm._held and not farm._looting) or hollowEngaged
 				local shredOn = farm.combatStandId == 311 and lp.Data.Stand.Value == 311 and not running
 				if not (engaged and shredOn) then
 					if shPhase ~= "idle" then
@@ -5847,7 +6105,14 @@ _G.ProjectSakuraBossFarm = {
 						farm._shredParkPos = nil
 					end
 				else
-					local boss = findBossModel(farm.name)
+					local boss = nil
+					if farm.name and not farm._held and not farm._looting then
+						boss = findBossModel(farm.name)
+					end
+					if not boss and hollowEngaged then
+						boss = hollowModel
+					end
+					local shTargetName = (boss and boss.Name) or farm.name or "Hollow"
 					local bHum = boss and boss:FindFirstChildOfClass("Humanoid")
 					if not boss or not bHum or bHum.Health <= 0 then
 						shPhase = "idle"
@@ -6001,7 +6266,7 @@ _G.ProjectSakuraBossFarm = {
 								shTickedAt = 0
 								shHighTp = false
 								shPhase = "lure"
-								bossLootLog("NEW DAWN SHRED: windup-skip cast at " .. farm.name .. " hp=" .. tostring(math.ceil(shLastHp)) .. " settle=[" .. settleState .. "] preDist=" .. tostring(math.floor(distNowPre * 10) / 10))
+								bossLootLog("NEW DAWN SHRED: windup-skip cast at " .. shTargetName .. " hp=" .. tostring(math.ceil(shLastHp)) .. " settle=[" .. settleState .. "] preDist=" .. tostring(math.floor(distNowPre * 10) / 10))
 							end
 							end)
 							if not okCast then
@@ -6030,7 +6295,7 @@ _G.ProjectSakuraBossFarm = {
 						elseif os.clock() - shStableAt > 6 then
 							farm._shredParkPos = nil
 							if shTicked then
-								bossLootLog("NEW DAWN SHRED: flame done on " .. farm.name .. " hp=" .. tostring(math.ceil(bHum.Health)) .. " -> reset + repeat")
+								bossLootLog("NEW DAWN SHRED: flame done on " .. shTargetName .. " hp=" .. tostring(math.ceil(bHum.Health)) .. " -> reset + repeat")
 								shPhase = "resetwait"
 								shResetAt = os.clock()
 								local ph3 = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
@@ -6041,7 +6306,7 @@ _G.ProjectSakuraBossFarm = {
 								shFlip = not shFlip
 								shPhase = "idle"
 								shNextCastAt = os.clock() + 8
-								bossLootLog("NEW DAWN SHRED: cast whiffed on " .. farm.name .. " (no ticks) -> reposition retry in 8s")
+								bossLootLog("NEW DAWN SHRED: cast whiffed on " .. shTargetName .. " (no ticks) -> reposition retry in 8s")
 							end
 						end
 					elseif shPhase == "resetwait" then
